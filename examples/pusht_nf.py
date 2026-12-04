@@ -63,7 +63,8 @@ parser.add_argument(
 parser.add_argument(
     "--ksos-flow-dir",
     default=None,
-    help="Output dir of ksos_l2o/train_state_sampler.py (needed for flow sampling)",
+    help="Output dir of ksos_l2o/train_state_sampler.py for --ksos-sampling flow "
+    "(default: sampler_plain_20ms for --ksos-cost plain, sampler_lse_20ms for lse)",
 )
 parser.add_argument("--ksos-num-samples", type=int, default=32, help="KSOS candidates per pass")
 parser.add_argument("--ksos-passes", type=int, default=1, help="KSOS passes per cycle (original: 5)")
@@ -79,9 +80,9 @@ parser.add_argument("--mppi-samples", type=int, default=1024, help="MPPI samples
 parser.add_argument(
     "--ksos-cost",
     choices=["lse", "plain"],
-    default="lse",
-    help="Score KSOS candidates with the LSE smoothed cost (100 noisy rollouts "
-    "each) or with a single rollout",
+    default="plain",
+    help="Score KSOS candidates with a single rollout (plain) or with the LSE "
+    "smoothed cost (100 noisy rollouts each)",
 )
 parser.add_argument("--elite-num", type=int, default=32, help="KSOS elites per pass")
 parser.add_argument(
@@ -256,7 +257,9 @@ elif args.algorithm == "globalmppi":
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from ksos_l2o.state_flow import make_flow_sampler
 
-        flow_sampler, flow_sigma = make_flow_sampler(args.ksos_flow_dir, task, 6)
+        flow_dir = args.ksos_flow_dir or {"lse": "ksos_l2o/data/sampler_lse_20ms",
+                                          "plain": "ksos_l2o/data/sampler_plain_20ms"}[args.ksos_cost]
+        flow_sampler, flow_sigma = make_flow_sampler(flow_dir, task, 6)
     learned_solver = None
     if args.ksos_solver == "learned":
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
