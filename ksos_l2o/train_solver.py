@@ -7,9 +7,10 @@ the converged barrier optimum and the exact SDP (CVXPY).
 
 --cost picks the f of the dual: the LSE-smoothed costs J (default) or the plain rollout costs J_plain.
 
-Label-free, as in KSOS_L2O: the loss is the dual objective f^T alpha_k of every
+Label-free: the loss is the normalized dual objective (f^T alpha_k - min f) / std f of every
 layer, weighted decay^(K - k) (deep supervision). The references are only used
 for the test report. Saves checkpoint.npz, config.json, curves and report.json.
+--eval-only reads the solver settings from the saved config.json.
 """
 import argparse
 import json
@@ -24,7 +25,8 @@ import numpy as np
 import optax
 
 from .checkpoint import load_pytree, save_pytree
-from .sdp_solver import SolverConfig, init_solver, kernel_and_features, moment_matrix, solve, solve_path
+from .sdp_solver import (SolverConfig, init_solver, kernel_and_features, load_config, moment_matrix, solve,
+                         solve_path)
 from .train_sampler import plateau_step
 
 
@@ -97,12 +99,17 @@ def references(test, cfg, cache):
 
 # ---- training ----
 
+def normalized_dual(alpha, f):
+    """(f^T alpha - min f) / std f: 0 on the best sample, scale-free across problems."""
+    return (alpha @ f - jnp.min(f, -1)) / (jnp.std(f, -1) + 1e-9)
+
+
 def make_losses(cfg, lb, ub, decay):
     k = jnp.arange(cfg.newton_steps + 1)
     weights = jnp.where(k == cfg.newton_steps, 1.0, decay ** (cfg.newton_steps - k))
 
     def per_layer(params, x, f, c):
-        return solve_path(params, x, f, c, lb, ub, cfg) @ f   # f^T alpha_k, k = 0..K
+        return normalized_dual(solve_path(params, x, f, c, lb, ub, cfg), f)   # k = 0..K
 
     batched = jax.vmap(per_layer, in_axes=(None, 0, 0, 0))
 
@@ -138,7 +145,7 @@ def train(cfg, train_set, val_set, bounds, out, epochs, steps_per_epoch, batch_s
         return keep(new_params, params), keep(new_state, opt_state), final, finite
 
     print(f"train {len(x_tr)} / val {len(val[0])} problems, n = {x_tr.shape[1]}, dim = {x_tr.shape[2]}, "
-          f"{cfg.newton_steps} Newton layers; untrained val f^T alpha {float(val_loss(params, *val)):.5f}")
+          f"{cfg.newton_steps} Newton layers; untrained val normalized dual {float(val_loss(params, *val)):.5f}")
     key = jax.random.PRNGKey(seed + 1)
     best, best_epoch, lr = np.inf, 0, learning_rate
     plateau_best, plateau_stale, stale = np.inf, 0, 0
@@ -172,7 +179,7 @@ def train(cfg, train_set, val_set, bounds, out, epochs, steps_per_epoch, batch_s
             break
     for name, values in curves.items():
         np.save(out / f"{name}_curve.npy", np.asarray(values))
-    print(f"best val f^T alpha {best:.5f} at epoch {best_epoch}")
+    print(f"best val normalized dual {best:.5f} at epoch {best_epoch}")
 
 
 # ---- test report ----
@@ -207,16 +214,26 @@ def latency_ms(params, x, f, c, lb, ub, cfg, repeats=100):
 def report(params, cfg, test, bounds, refs):
     lb, ub = map(jnp.asarray, bounds)
     x, f, c = (jnp.asarray(test[k]) for k in ("x", "J", "context"))
-    alpha_learned = np.asarray(jax.jit(jax.vmap(lambda x, f, c: solve(params, x, f, c, lb, ub, cfg)[0]))(x, f, c))
+    path = np.asarray(jax.jit(jax.vmap(lambda x, f, c: solve_path(params, x, f, c, lb, ub, cfg)))(x, f, c))
+    alpha_learned = path[:, -1]
     x, f = np.asarray(x), np.asarray(f)
     alphas = {"learned": alpha_learned, "newton-rs (controller)": refs["alpha_rs"],
               "barrier optimum": refs["alpha_opt"], "exact SDP (CVXPY)": refs["alpha_sdp"]}
     a_sdp, a_rs = refs["alpha_sdp"], refs["alpha_rs"]
     z_sdp = np.einsum("bn,bnd->bd", a_sdp, x)
 
+    # gap to the exact SDP in units of std f, per learned layer (0 = warm start)
+    gap = lambda a: (np.sum(f * (a - a_sdp), 1)) / (f.std(1) + 1e-9)
+    layer_gaps = [gap(path[:, k]) for k in range(path.shape[1])]
+
     def min_eig(xi, a):
         phi = kernel_and_features(jnp.asarray(xi), cfg.sigma, cfg.kernel_jitter)[1]
         return jnp.linalg.eigvalsh(moment_matrix(jnp.asarray(a), phi, cfg.lambd))[0]
+
+    layer_eigs = [float(np.min(jax.vmap(min_eig)(x, path[:, k]))) for k in range(path.shape[1])]
+    print("learned per layer (0 = warm start): normalized gap to the exact SDP median / p90, min eig M:\n  "
+          + "\n  ".join(f"{k}: {np.median(g):.4f} / {np.percentile(g, 90):.4f}, {e:.1e}"
+                        for k, (g, e) in enumerate(zip(layer_gaps, layer_eigs))))
 
     # plain rollout cost of each solver's z, of the best sample, and of the best sample again as a check
     best = np.argmin(test["J_plain"], axis=1)
@@ -232,11 +249,13 @@ def report(params, cfg, test, bounds, refs):
     print(f"\n{len(x)} held-out problems, n = {x.shape[1]}. Against the exact SDP (CVXPY): dual gap = f^T (alpha - alpha_cvx), "
           f"|alpha - alpha_cvx|_1, |z - z_cvx| (median / max).\nrs gap = f^T (alpha - alpha_rs). "
           f"rollout = plain cost of z = X^T alpha (median, and median ratio to the best sample).")
-    print(f"{'solver':<24}{'f^T alpha':>10}{'dual gap':>10}{'|da|_1':>8}{'|dz| med':>9}{'|dz| max':>9}{'rs gap':>10}"
+    print("normalized gap = dual gap / std f, median and p90.")
+    print(f"{'solver':<24}{'f^T alpha':>10}{'dual gap':>10}{'ngap med':>9}{'ngap p90':>9}{'|da|_1':>8}{'|dz| med':>9}{'|dz| max':>9}{'rs gap':>10}"
           f"{'min eig':>9}{'|sum-1|':>9}{'rollout':>9}{'/best':>7}")
     for (name, a), cost in zip(alphas.items(), costs):
         dz = np.linalg.norm(np.einsum("bn,bnd->bd", a, x) - z_sdp, axis=1)
         row = {"dual_value": float(np.mean(np.sum(f * a, 1))),
+               "normalized_gap_median": float(np.median(gap(a))), "normalized_gap_p90": float(np.percentile(gap(a), 90)),
                "dual_gap_vs_cvxpy": float(np.mean(np.sum(f * (a - a_sdp), 1))),
                "alpha_l1_to_cvxpy": float(np.mean(np.abs(a - a_sdp).sum(1))),
                "z_dist_to_cvxpy_median": float(np.median(dz)),
@@ -247,10 +266,14 @@ def report(params, cfg, test, bounds, refs):
                "rollout_median": float(np.median(cost)),
                "rollout_ratio_median": float(np.median(cost / best_cost))}
         rows[name] = row
-        print(f"{name:<24}{row['dual_value']:>10.5f}{row['dual_gap_vs_cvxpy']:>10.1e}{row['alpha_l1_to_cvxpy']:>8.3f}"
+        print(f"{name:<24}{row['dual_value']:>10.5f}{row['dual_gap_vs_cvxpy']:>10.1e}{row['normalized_gap_median']:>9.4f}"
+              f"{row['normalized_gap_p90']:>9.4f}{row['alpha_l1_to_cvxpy']:>8.3f}"
               f"{row['z_dist_to_cvxpy_median']:>9.2e}{row['z_dist_to_cvxpy_max']:>9.2e}{row['dual_gap_vs_rs']:>10.1e}"
               f"{row['min_eig']:>9.1e}{row['sum_residual']:>9.1e}{row['rollout_median']:>9.4f}{row['rollout_ratio_median']:>7.3f}")
-    print(f"{'best sample':<24}{'':>82}{np.median(best_cost):>9.4f}{1.0:>7.3f}")
+    print(f"{'best sample':<24}{'':>100}{np.median(best_cost):>9.4f}{1.0:>7.3f}")
+    rows["learned"]["layer_normalized_gap_median"] = [float(np.median(g)) for g in layer_gaps]
+    rows["learned"]["layer_normalized_gap_p90"] = [float(np.percentile(g, 90)) for g in layer_gaps]
+    rows["learned"]["layer_min_eig"] = layer_eigs
     rows["learned"]["latency_ms"] = latency_ms(params, jnp.asarray(x), jnp.asarray(f), c, lb, ub, cfg)
     rows["newton-rs (controller)"]["latency_ms"] = float(refs["rs_ms"])
     print(f"time per solve: learned {rows['learned']['latency_ms']:.2f} ms ({jax.default_backend()}, single problem, jitted), "
@@ -259,8 +282,9 @@ def report(params, cfg, test, bounds, refs):
 
 
 def main(args):
-    cfg = replace(SolverConfig(), newton_steps=args.newton_steps)
     out = Path(args.output_dir)
+    cfg = (load_config(out)[0] if args.eval_only else
+           replace(SolverConfig(), newton_steps=args.newton_steps, learned_warm_start=not args.no_learned_warm_start))
     out.mkdir(parents=True, exist_ok=True)
     train_set, val_set, test_set, bounds = load_data(args.data, args.val_size, args.test_size, args.cost)
     if not args.eval_only:
@@ -281,7 +305,8 @@ if __name__ == "__main__":
     p.add_argument("--data", default="ksos_l2o/data/dual_dataset.npz")
     p.add_argument("--cost", choices=["lse", "plain"], default="lse", help="f of the dual: J (LSE) or J_plain")
     p.add_argument("--output-dir", default="ksos_l2o/data/sdp_solver")
-    p.add_argument("--newton-steps", type=int, default=SolverConfig.newton_steps)
+    p.add_argument("--newton-steps", type=int, default=SolverConfig.newton_steps, help="0 = the warm start alone")
+    p.add_argument("--no-learned-warm-start", action="store_true", help="Newton layers from the uniform point (ablation)")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--steps-per-epoch", type=int, default=100)
     p.add_argument("--batch-size", type=int, default=32)

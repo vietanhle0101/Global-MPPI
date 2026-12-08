@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 from . import dual
-from .sdp_solver import (SolverConfig, init_solver, kernel_and_features, moment_matrix, newton_step,
-                         predict_logits, solve, solve_path, warm_start)
+from .sdp_solver import (SolverConfig, init_solver, init_tau_parameters, kernel_and_features, moment_matrix,
+                         newton_step, predict_logits, solve, solve_path, tau_schedule, warm_start)
 
 CFG = SolverConfig(hidden_dim=16, gnn_layers=2, newton_steps=3)
 DATA = Path("ksos_l2o/data/dual_dataset.npz")
@@ -78,3 +78,24 @@ def test_newton_layers_reach_the_newton_rs_barrier_optimum(problem):
     reference = dual.solve(f, dual.features(x, CFG.sigma, jitter=0.0), t, CFG.lambd, iterations=60)[0]
     assert jnp.abs(alpha - reference).max() < 1e-4
     assert jnp.abs(alpha @ f - reference @ f) < 1e-6
+
+
+def test_cumsoftmax_schedule_increases_to_tau_final():
+    tau_start, tau_final = 20.0, 3200.0
+    even = tau_schedule(init_tau_parameters(4), tau_start, tau_final)
+    assert jnp.allclose(jnp.log(even), jnp.log(tau_start) + jnp.log(tau_final / tau_start) * jnp.arange(1, 5) / 4)
+    taus = tau_schedule(jax.random.normal(jax.random.PRNGKey(0), (5,)) * 3, tau_start, tau_final)
+    assert jnp.all(jnp.diff(taus) > 0) and taus[0] > tau_start
+    assert jnp.isclose(taus[-1], tau_final, rtol=1e-12)
+    old = tau_schedule(init_tau_parameters(3, "sorted_sigmoid"), tau_start, tau_final, "sorted_sigmoid")
+    assert old[-1] < tau_final
+
+
+def test_solver_ablations_run(problem):
+    x, f, c, lb, ub = (a[0] if a.ndim > 1 else a for a in problem)
+    for cfg in (SolverConfig(hidden_dim=16, gnn_layers=2, newton_steps=0),
+                SolverConfig(hidden_dim=16, gnn_layers=2, newton_steps=2, learned_warm_start=False)):
+        params = init_solver(jax.random.PRNGKey(0), x.shape[1], c.shape[0], cfg)
+        path = solve_path(params, x, f, c, lb, ub, cfg)
+        assert path.shape == (cfg.newton_steps + 1, x.shape[0]) and jnp.allclose(path.sum(1), 1.0)
+    assert jnp.allclose(path[0], 1.0 / x.shape[0])
