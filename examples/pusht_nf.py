@@ -51,7 +51,7 @@ parser.add_argument(
     "--ksos-solver-dir",
     default=None,
     help="Output dir of ksos_l2o/train_solver.py for --ksos-solver learned "
-    "(default: sdp_solver_k2 for --ksos-cost lse, sdp_solver_k2_plain for plain)",
+    "(default: sdp_solver_k2_plain_paper for --ksos-cost plain, sdp_solver_k2 for lse)",
 )
 parser.add_argument(
     "--ksos-sampling",
@@ -66,17 +66,6 @@ parser.add_argument(
     help="Output dir of ksos_l2o/train_state_sampler.py for --ksos-sampling flow "
     "(default: sampler_plain_20ms for --ksos-cost plain, sampler_lse_20ms for lse)",
 )
-parser.add_argument("--ksos-num-samples", type=int, default=32, help="KSOS candidates per pass")
-parser.add_argument("--ksos-passes", type=int, default=1, help="KSOS passes per cycle (original: 5)")
-parser.add_argument(
-    "--mppi-noise",
-    type=float,
-    default=0.1,
-    help="MPPI noise in the first pass when using the flow",
-)
-parser.add_argument("--temperature", type=float, default=0.001, help="MPPI temperature")
-parser.add_argument("--mppi-iterations", type=int, default=1, help="MPPI iterations after each KSOS solve")
-parser.add_argument("--mppi-samples", type=int, default=1024, help="MPPI samples per iteration")
 parser.add_argument(
     "--ksos-cost",
     choices=["lse", "plain"],
@@ -84,7 +73,6 @@ parser.add_argument(
     help="Score KSOS candidates with a single rollout (plain) or with the LSE "
     "smoothed cost (100 noisy rollouts each)",
 )
-parser.add_argument("--elite-num", type=int, default=32, help="KSOS elites per pass")
 parser.add_argument(
     "--seeds",
     type=lambda s: [int(x) for x in s.split(",")],
@@ -109,8 +97,19 @@ parser.add_argument(
     default=False,
     help="Random start per seed near the goal: block 1-12 cm away, |angle| < 0.3",
 )
-parser.add_argument("--frequency", type=float, default=50.0, help="Replanning frequency (Hz)")
-parser.add_argument("--duration", type=float, default=10.0, help="Episode length (s), 500 steps at 50 Hz")
+parser.add_argument(
+    "--replan-steps",
+    type=int,
+    default=1,
+    help="Replan every this many planner physics steps (20 ms in pusht.xml): 1 = 20 ms, 2 = 40 ms, 3 = 60 ms",
+)
+parser.add_argument("--duration", type=float, default=10.0, help="Episode length (s)")
+parser.add_argument(
+    "--single-pass",
+    action="store_true",
+    help="No MPPI: roll out 1024 KSOS candidates, the last replan's KSOS solution among them, and plan "
+    "with the cheapest (the learned solver gets the 32 cheapest), one rollout pass per replan",
+)
 parser.add_argument(
     "--goal-pos-tol",
     type=float,
@@ -118,28 +117,6 @@ parser.add_argument(
     help="Stop the episode when the block is this close (m) to the goal. 0 = never stop",
 )
 parser.add_argument("--goal-angle-tol", type=float, default=0.05, help="Angle tolerance (rad) for stopping")
-parser.add_argument("--cycles", type=int, default=None, help="Number of steps per episode, overrides --duration")
-parser.add_argument(
-    "--log-l2s",
-    action=argparse.BooleanOptionalAction,
-    default=False,
-    help="Save the KSOS candidates and costs of each cycle to data/l2s/raw/",
-)
-parser.add_argument(
-    "--wandb-project",
-    default="global-mppi",
-    help="W&B project name (default: global-mppi)",
-)
-parser.add_argument(
-    "--wandb-entity",
-    default=None,
-    help="W&B entity/team (defaults to your W&B account's default entity)",
-)
-parser.add_argument(
-    "--wandb-key",
-    default=None,
-    help="W&B API key. Only needed the first time; afterwards it is cached.",
-)
 parser.add_argument(
     "--headless",
     action=argparse.BooleanOptionalAction,
@@ -147,25 +124,6 @@ parser.add_argument(
     help="Run without a viewer window and record the rollout to a video "
     "(uploaded to W&B when --wandb is set). Use on remote/headless machines. "
     "On by default; use --no-headless to open an interactive viewer.",
-)
-
-parser.add_argument(
-    "--warm-start",
-    action=argparse.BooleanOptionalAction,
-    default=True,
-    help="Add the previous plan (shifted in time) as a KSOS candidate",
-)
-parser.add_argument(
-    "--keep-check",
-    action=argparse.BooleanOptionalAction,
-    default=True,
-    help="Roll out the MPPI mean and keep the start if it is cheaper (--no-keep-check saves one rollout)",
-)
-parser.add_argument(
-    "--exec-physics",
-    choices=["planner", "fine"],
-    default="planner",
-    help="Simulate with the planner settings from the XML, or with 1 ms steps and 100 solver iterations",
 )
 
 subparsers = parser.add_subparsers(
@@ -185,6 +143,7 @@ if args.algorithm is None:
 
 # Define the task (cost and dynamics)
 task = PushT()
+replan_period = args.replan_steps * task.dt
 
 # Authenticate with Weights & Biases. The first time, prompt for an API key
 # (grab yours from https://wandb.ai/authorize); it is cached in ~/.netrc so
@@ -202,9 +161,7 @@ if args.wandb:
         except OSError:
             return False
 
-    if args.wandb_key:
-        wandb.login(key=args.wandb_key)
-    elif _wandb_logged_in():
+    if _wandb_logged_in():
         wandb.login()
     else:
         key = getpass.getpass(
@@ -267,34 +224,34 @@ elif args.algorithm == "globalmppi":
         from ksos_l2o.sdp_solver import load_learned_solver
 
         solver_dir = args.ksos_solver_dir or {"lse": "ksos_l2o/data/sdp_solver_k2",
-                                              "plain": "ksos_l2o/data/sdp_solver_k2_plain"}[args.ksos_cost]
+                                              "plain": "ksos_l2o/data/sdp_solver_k2_plain_paper"}[args.ksos_cost]
         learned_solver = load_learned_solver(
             solver_dir, np.tile(task.u_min, 6), np.tile(task.u_max, 6), pusht_context
         )
     ctrl = GlobalMPPI(
         task,
-        num_samples=args.mppi_samples,
+        num_samples=1024,
         noise_level=0.1,
-        temperature=args.temperature,
+        temperature=0.001,
         spline_type="cubic",
         plan_horizon=1.0,
         num_knots=6,
-        iterations=args.mppi_iterations,
+        iterations=1,
         ksos_solver="newton-rs" if args.ksos_solver == "learned" else args.ksos_solver,
         ksos_sampling=args.ksos_sampling,
-        ksos_num_samples=args.ksos_num_samples,
-        elite_num=args.elite_num,
+        ksos_num_samples=1024 if args.single_pass else 32,
+        elite_num=32,
         ksos_flow_sampler=flow_sampler,
         ksos_learned_solver=learned_solver,
     )
-    ctrl.ksos_num_restart = args.ksos_passes
-    ctrl.ksos_warm_start = args.warm_start
-    ctrl.mppi_keep_check = args.keep_check
+    ctrl.ksos_num_restart = 1
+    ctrl.ksos_warm_start = True
+    ctrl.single_pass = args.single_pass
     ctrl.is_lse_smoothing = args.ksos_cost == "lse"
     if flow_sampler is not None and flow_sigma is not None:
         # use the same LSE sigma as in training for the first pass
         ctrl.lse_smoothing_sigma = ctrl.lse_smoothing_sigma.at[0].set(flow_sigma)
-        ctrl.mppi_noise = ctrl.mppi_noise.at[0].set(args.mppi_noise)
+        ctrl.mppi_noise = ctrl.mppi_noise.at[0].set(0.1)
 
 def goal_reached(data):
     angle = np.arctan2(np.sin(data.qpos[2]), np.cos(data.qpos[2]))
@@ -306,10 +263,6 @@ videos = []
 for trial_idx in args.seeds:
     # Define the model used for simulation
     mj_model = task.mj_model
-    if args.exec_physics == "fine":
-        mj_model.opt.timestep = 0.001
-        mj_model.opt.iterations = 100
-        mj_model.opt.ls_iterations = 50
     mj_data = mujoco.MjData(mj_model)
     if args.near_goal_init:
         import jax
@@ -340,19 +293,16 @@ for trial_idx in args.seeds:
         ctrl,
         mj_model,
         mj_data,
-        frequency=args.frequency,
+        frequency=1.0 / replan_period,
         show_traces=False,
         record_video=False,
         max_traces=5,
         current_seed=trial_idx,
-        max_cycles=args.cycles if args.cycles is not None else round(args.duration * args.frequency),
+        max_cycles=round(args.duration / replan_period),
         goal_reached=goal_reached if args.goal_pos_tol > 0 else None,
         current_task="pushT_globalmppi",
         use_wandb=args.wandb,
-        wandb_project=args.wandb_project,
-        wandb_entity=args.wandb_entity,
         headless=args.headless,
-        log_l2s=args.log_l2s,
     )
     if video is not None:
         videos.append(video)

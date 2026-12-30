@@ -180,7 +180,7 @@ def run_interactive(  # noqa: PLR0912, PLR0915
 
     # Figure out how many sim steps to run before replanning
     replan_period = 1.0 / frequency
-    sim_steps_per_replan = int(replan_period / mj_model.opt.timestep)
+    sim_steps_per_replan = int(replan_period / mj_model.opt.timestep + 1e-9)  # 1e-9: 0.06 / 0.02 is 2.999...
     sim_steps_per_replan = max(sim_steps_per_replan, 1)
     step_dt = sim_steps_per_replan * mj_model.opt.timestep
     actual_frequency = 1.0 / step_dt
@@ -214,12 +214,15 @@ def run_interactive(  # noqa: PLR0912, PLR0915
     if controller.ctrl_name == "globalmppi":
         jit_ksos_rollout = jax.jit(controller.ksos_rollout)
         jit_safeguarded_optimize = jax.jit(controller.safeguarded_optimize)
+        jit_single_pass_plan = jax.jit(controller.single_pass_plan)
         # run a full cycle twice, the second call gets the same types as in the loop
         for _ in range(2):
             policy_params = jit_ksos_rollout(mjx_data, policy_params.replace(iter=0))
             policy_params = controller.solve_ksos(policy_params, mjx_data)
             policy_params = policy_params.replace(mean=policy_params.ksos_mean)
-            policy_params, *_ = jit_safeguarded_optimize(mjx_data, policy_params)
+            policy_params, *_ = (jit_single_pass_plan if controller.single_pass else jit_safeguarded_optimize)(
+                mjx_data, policy_params
+            )
     else:
 
         jit_optimize = jax.jit(controller.optimize)
@@ -510,9 +513,12 @@ def run_interactive(  # noqa: PLR0912, PLR0915
                         # 4. Time the MPPI local-search refinement
                         # ============================================================
                         mppi_start = time.perf_counter()
-                        policy_params, rollouts, best_cost, pass_costs = jit_safeguarded_optimize(
-                            mjx_data, policy_params
-                        )
+                        if controller.single_pass:
+                            policy_params, best_cost, pass_costs = jit_single_pass_plan(mjx_data, policy_params)
+                        else:
+                            policy_params, rollouts, best_cost, pass_costs = jit_safeguarded_optimize(
+                                mjx_data, policy_params
+                            )
                         pass_cost_log.append(tuple(x.item() for x in pass_costs))
                         mppi_time = time.perf_counter() - mppi_start
 
@@ -638,7 +644,7 @@ def run_interactive(  # noqa: PLR0912, PLR0915
                         f"  Costs{label}: best candidate {cand:.3f}, "
                         f"KSOS solution {ksos_c:.3f}"
                         + (" (worse, used best candidate)" if used_cand else "")
-                        + f", MPPI solution {mppi_c:.3f}"
+                        + ("" if np.isnan(mppi_c) else f", MPPI solution {mppi_c:.3f}")
                         + (" (worse, kept pre-MPPI plan)" if kept else "")
                     )
             cycle_count += 1

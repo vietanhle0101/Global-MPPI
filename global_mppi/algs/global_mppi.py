@@ -108,6 +108,7 @@ class GlobalMPPI(SamplingBasedController):
         self.mppi_noise = self.lse_smoothing_sigma  # MPPI noise per pass
         self.ksos_warm_start = False  # add the shifted previous plan as a KSOS candidate
         self.mppi_keep_check = True  # roll out the MPPI mean and keep the start if it is cheaper
+        self.single_pass = False  # no MPPI: plan with the cheapest candidate, see single_pass_plan
         self.lse_lambda = 0.1
 
         # ksos parameters
@@ -343,6 +344,8 @@ class GlobalMPPI(SamplingBasedController):
         knots, params = self.sample_ksos_knots(params, state)
         if self.ksos_warm_start:
             knots = knots.at[0].set(new_mean)
+        if self.single_pass:  # the last replan's KSOS solution, evaluated now
+            knots = knots.at[1].set(self.interp_func(new_tk, tk, params.ksos_mean[None])[0])
         knots = jnp.clip(knots, self.task.u_min, self.task.u_max)
 
         rng, dr_rng = jax.random.split(params.rng)
@@ -370,11 +373,16 @@ class GlobalMPPI(SamplingBasedController):
         `ksos_mean`. Falls back to returning `params` unchanged if every
         elite is filtered out or the solver fails.
 
-        With `self.ksos_learned_solver`, all candidates go to the learned solver
-        instead (it needs `state` for its context)."""
+        With `self.ksos_learned_solver`, the `self.elite_num` cheapest candidates (all of
+        them by default) go to the learned solver instead, unfiltered (it needs `state`
+        for its context)."""
         if self.ksos_learned_solver is not None:
-            n = params.lse_cost.shape[0]
-            z, cost = self.ksos_learned_solver(params.knots.reshape(n, -1), params.lse_cost, state)
+            knots, costs = params.knots, params.lse_cost
+            if costs.shape[0] > self.elite_num:
+                keep = jnp.argsort(costs)[: self.elite_num]
+                knots, costs = knots[keep], costs[keep]
+            n = costs.shape[0]
+            z, cost = self.ksos_learned_solver(knots.reshape(n, -1), costs, state)
             return params.replace(
                 ksos_mean=jnp.asarray(z, jnp.float32).reshape(self.num_knots, self.task.model.nu),
                 ksos_result_cost=jnp.asarray(cost, jnp.float32),
@@ -457,6 +465,19 @@ class GlobalMPPI(SamplingBasedController):
         mppi_mean = jnp.sum(weights[:, None, None] * rollouts.knots, axis=0)
 
         return params.replace(mean=mppi_mean)
+
+    def single_pass_plan(
+        self, state: mjx.Data, params: GlobalMPPIParams
+    ) -> Tuple[GlobalMPPIParams, jax.Array, Tuple[jax.Array, ...]]:
+        """Plan without MPPI: the cheapest candidate of the KSOS rollout pass. Candidate 1 of
+        that pass is the last replan's KSOS solution (see `ksos_rollout`), so the plan is the
+        KSOS solution or the best sample, whichever is cheaper, and a replan is one rollout pass.
+        The KSOS solution solved now is evaluated at the next replan.
+        Returns params, the plan's cost and the costs printed as for `safeguarded_optimize`."""
+        best = jnp.argmin(params.cand_cost)
+        cost = params.cand_cost[best]
+        printed = (cost, params.cand_cost[1], jnp.float32(jnp.nan), best != 1, False)
+        return params.replace(mean=params.knots[best]), cost, printed
 
     def safeguarded_optimize(
         self, state: mjx.Data, params: GlobalMPPIParams

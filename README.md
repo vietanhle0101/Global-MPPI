@@ -30,9 +30,14 @@ Run everything from the repo root. To share a GPU between JAX jobs, set
 ## PushT
 
 ```bash
-# Recommended: flow sampler + learned solver (NF + L2O), plain cost
+# Recommended: flow sampler + learned solver (NF + L2O), plain cost.
+# Default: the learned KSOS solution or the best sample starts MPPI
 PYTHONPATH=. python examples/pusht_nf.py --seeds 0,1,2 --near-goal-init \
   --ksos-sampling flow --ksos-solver learned globalmppi
+
+# Single pass (no MPPI): the learned KSOS solution or the best sample
+PYTHONPATH=. python examples/pusht_nf.py --seeds 0,1,2 --near-goal-init \
+  --ksos-sampling flow --ksos-solver learned --single-pass globalmppi
 
 # LSE cost instead of plain
 PYTHONPATH=. python examples/pusht_nf.py --seeds 0,1,2 --near-goal-init \
@@ -50,18 +55,36 @@ The plain cost scores each KSOS candidate with one rollout; LSE uses 100 noisy
 rollouts. On 20 near-goal seeds, plain reached the goal 20/20 times against
 15/20 for LSE, at 44 ms per replan instead of 54 ms. The learned models default
 to the ones trained for the chosen cost (`sampler_plain_20ms` +
-`sdp_solver_k2_plain`, or `sampler_lse_20ms` + `sdp_solver_k2`); override with
-`--ksos-flow-dir` / `--ksos-solver-dir`.
+`sdp_solver_k2_plain_paper`, the paper's solver, or `sampler_lse_20ms` + `sdp_solver_k2`,
+trained before the paper's solver changes); override with `--ksos-flow-dir` / `--ksos-solver-dir`.
+
+Both start with a KSOS pass: flow candidates are rolled out once and the learned
+solver solves on 32 of them. The default (32 candidates) then runs MPPI from the
+KSOS solution, or from the best candidate if that is cheaper, and keeps the MPPI
+result only if it beats its start: two more rollout passes. The single pass skips
+MPPI: it rolls out 1024 candidates, the previous replan's KSOS solution among
+them, gives the 32 cheapest to the solver and executes the cheapest candidate. The
+plan is the KSOS solution or the best sample, whichever is cheaper, for one
+rollout pass per replan; each KSOS solution is evaluated one replan late.
+
+On 20 near-goal seeds (0-19), NF + learned solver (goal reached, median time to goal):
+
+| Planner | Compute per replan | Replan every 20 ms | Every 40 ms (`--replan-steps 2`) |
+| --- | --- | --- | --- |
+| Default (MPPI) | 44 ms (p95 47 ms) | 20/20, 3.05 s | 20/20, 2.32 s |
+| Single pass | 20 ms (p95 21 ms) | 20/20, 3.13 s | 20/20, 1.98 s |
 
 | Flag | Meaning |
 | --- | --- |
 | `--seeds 0,1,2` | One episode per seed (default 0-5). |
 | `--near-goal-init`, `--random-init`, `--init-qpos x,y,th,px,py` | Start state. |
-| `--duration 10` | Episode length (s, 50 Hz replanning). |
+| `--duration 10` | Episode length (s). |
+| `--replan-steps 2` | Replan every 2 physics steps of 20 ms, i.e. every 40 ms (default 1: 20 ms). |
 | `--goal-pos-tol 0.005 --goal-angle-tol 0.05` | Stop at the goal; `0` never stops. |
 | `--ksos-sampling {uniform,sobol,flow}` | How KSOS candidates are drawn. |
 | `--ksos-solver {newton,newton-rs,learned}` | KSOS dual solver (default `newton-rs`). |
 | `--ksos-cost {plain,lse}` | KSOS candidate score (default `plain`). |
+| `--single-pass` | No MPPI, one rollout pass of 1024 candidates per replan (see above). |
 | `--no-headless`, `--wandb` | Open the viewer / log to Weights & Biases. |
 
 Runs write per-seed histories and one combined video to
@@ -89,7 +112,7 @@ PYTHONPATH=. python -m ksos_l2o.train_state_sampler --init ksos_l2o/data/sampler
 PYTHONPATH=. python -m ksos_l2o.generate_flow_dataset \
   --sampler-dir ksos_l2o/data/sampler_lse_20ms --out ksos_l2o/data/dual_dataset.npz
 JAX_PLATFORMS=cpu PYTHONPATH=. python -m ksos_l2o.train_solver --newton-steps 2 --cost plain \
-  --data ksos_l2o/data/dual_dataset.npz --output-dir ksos_l2o/data/sdp_solver_k2_plain
+  --data ksos_l2o/data/dual_dataset.npz --output-dir ksos_l2o/data/sdp_solver_k2_plain_paper
 # LSE solver: --cost lse --output-dir ksos_l2o/data/sdp_solver_k2
 ```
 
